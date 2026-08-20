@@ -1,0 +1,63 @@
+# ---------------------------------------------------------------------------
+# Environments
+# ---------------------------------------------------------------------------
+# venv/ is a STALE, PARTIAL environment (missing pyarrow, lightgbm, openpyxl,
+# boto3). The pipeline actually runs on system Python 3.11. Never commit it;
+# see README/PROJECT_STATUS for the environment of record.
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+
+# ---------------------------------------------------------------------------
+# Data: NONE OF IT IS COMMITTED. This is a code-only repository.
+# ---------------------------------------------------------------------------
+# Everything under data/ and outputs/ is excluded, deliberately and completely:
+#   data/raw/         depot exports and bulk telemetry dumps (one is 14.6 GB)
+#   data/processed/   engineered feature tables
+#   data/cache/       per-day ingest caches
+#   outputs/          model results and the Excel deliverables
+#   predictions/      frozen prediction snapshots (feedback loop)
+#   telemetry_raw_parquet/  superseded local raw extract
+#
+# CONSEQUENCE, stated plainly: git now protects the CODE only. The
+# irreplaceable inputs -- data/raw/'s hand-received depot Excel logs, which no
+# script can regenerate -- and predictions/'s frozen snapshots, which are the
+# evidence base for prospective validation, still live on exactly one machine.
+# They need a separate backup path (S3, or the company network drive). Version
+# control does not cover them and is not intended to.
+data/
+outputs/
+predictions/
+telemetry_raw_parquet/
+
+# ---------------------------------------------------------------------------
+# Credentials -- never commit. dtc_summary.py reads TRANSVOLT_WEBHOOK_TOKEN
+# from the environment; boto3 uses the default chain.
+# ---------------------------------------------------------------------------
+.env
+.env.*
+*.pem
+.aws/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---------------------------------------------------------------------------
+# Bulk telemetry dumps -- NEVER commit these
+# ---------------------------------------------------------------------------
+# A 14.6 GB GUID-named raw export landed in data/raw/ on 2026-08-20 and was
+# caught only by a pre-commit size check. Bulk telemetry belongs in S3 and in
+# data/cache/, never in git. The curated depot logs in data/raw/ stay tracked;
+# these machine-named bulk dumps do not.
+data/raw/????????-????-????-????-????????????.csv
+data/raw/*.parquet
+
+# Ad-hoc refresh pulls -- point-in-time API dumps used for prospective
+# validation. Regenerable from dtc_summary.py; keep the frozen snapshots in
+# predictions/ instead, which are what validation is actually scored against.
+data/processed/*_refresh.csv

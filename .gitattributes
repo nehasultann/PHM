@@ -1,0 +1,10 @@
+# Normalise line endings so a Windows checkout doesn't show every file as
+# modified. Text files are stored LF in the repo, checked out native.
+* text=auto
+
+*.py   text diff=python
+*.md   text
+*.csv  text
+*.ipynb text
+*.xlsx binary
+*.parquet binary

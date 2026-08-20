@@ -1,0 +1,27 @@
+#!/bin/sh
+# Reject any staged file larger than 50 MB.
+#
+# Written after a 14.6 GB raw telemetry CSV (data/raw/<guid>.csv) was staged by
+# a plain `git add -A` and caught by hand. .gitignore covers the patterns we
+# know about; this covers the ones we don't. A blob that size is effectively
+# unremovable once committed -- it must be stopped before it lands.
+LIMIT=52428800
+fail=0
+for f in $(git diff --cached --name-only --diff-filter=ACM); do
+    [ -f "$f" ] || continue
+    size=$(wc -c < "$f")
+    if [ "$size" -gt "$LIMIT" ]; then
+        printf 'BLOCKED: %s is %s MB (limit 50 MB)\n' "$f" "$((size / 1048576))" >&2
+        fail=1
+    fi
+done
+if [ "$fail" -eq 1 ]; then
+    cat >&2 <<'MSG'
+
+Large files must not enter git history. Options:
+  - add it to .gitignore (bulk telemetry belongs in S3 / data/cache/)
+  - if it is genuinely needed, commit a checksum + a documented fetch step
+To override deliberately: git commit --no-verify
+MSG
+    exit 1
+fi
