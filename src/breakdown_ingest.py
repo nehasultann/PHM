@@ -129,10 +129,25 @@ def _find_header_row(ws, expect_cols: dict) -> int | None:
 
 
 def _month_from_filename(name: str) -> int | None:
+    """Reporting month from the filename, by month NAME or by numeric date.
+
+    The numeric fallback is not cosmetic. Returning None disables the
+    date-entry-bug guard in _read_sheet() for that whole file -- silently, with
+    the QC table then reporting 0 mismatches dropped, which reads identically to
+    "this file was clean". "KHAPRI RECONCILATION 31-5-2026.xlsx" hit exactly
+    that: it names its month numerically, so its 9 rows were accepted entirely
+    unchecked while the sibling Khapri files that DID parse dropped 11 and 12
+    bug-corrupted rows each.
+    """
     low = name.lower()
     for k, v in MONTH_FROM_FILENAME.items():
         if k in low:
             return v
+    # DD-MM-YY / DD-MM-YYYY (also DD/MM/YY) -- these files are day-first, so
+    # the middle field is the month: "31-5-2026" -> May, "31-03-26" -> March.
+    m = re.search(r"\b(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})\b", low)
+    if m and 1 <= int(m.group(2)) <= 12:
+        return int(m.group(2))
     return None
 
 

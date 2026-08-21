@@ -31,14 +31,25 @@ import numpy as np
 import pandas as pd
 
 import paths
+import snapshot
 from dtc_forecast import TARGETS
 
 OLD_PATH = paths.DATA_PROCESSED / "dtc_summary.csv"
 NEW_PATH = paths.DATA_PROCESSED / "dtc_summary_refresh.csv"
-OLD_HORIZON = pd.Timestamp("2026-08-11")
 
-FIRST_OCC_PRED = paths.OUTPUTS / "19_dtc_survival_by_fault_type.csv"
-RECUR_PRED = paths.OUTPUTS / "23_dtc_recurrence_by_fault_type.csv"
+# Predictions are read from the newest FROZEN snapshot when one exists, and the
+# horizon comes from that snapshot's own metadata rather than a constant here.
+# outputs/19_ and outputs/23_ are rewritten in place by every pipeline run, so
+# scoring them directly can silently mean scoring a model that has already been
+# refitted on the data it is being validated against. snapshot.resolve()
+# returns horizon=None when it falls back to those live files, which is the
+# signal to warn instead of quietly reporting a prospective-looking number.
+FIRST_OCC_PRED, _H1 = snapshot.resolve("19_dtc_survival_by_fault_type.csv")
+RECUR_PRED, _H2 = snapshot.resolve("23_dtc_recurrence_by_fault_type.csv")
+
+_SNAPSHOT_HORIZON = _H1 or _H2
+OLD_HORIZON = (pd.Timestamp(_SNAPSHOT_HORIZON) if _SNAPSHOT_HORIZON
+               else pd.Timestamp("2026-08-11"))
 
 
 def load_dtc(path) -> pd.DataFrame:
@@ -130,6 +141,19 @@ def main() -> None:
     old = load_dtc(OLD_PATH)
     new = load_dtc(NEW_PATH)
     new_horizon = new["day"].max()
+
+    if _SNAPSHOT_HORIZON:
+        print(f"scoring FROZEN snapshot: {FIRST_OCC_PRED.parent.name}  "
+              f"(predictions immutable since they were written)")
+    else:
+        print("WARNING: no frozen snapshot found -- scoring outputs/ directly.\n"
+              "         Those files are rewritten by every pipeline run, so if "
+              "any model has\n"
+              "         been re-fitted since the predictions were made, what "
+              "follows is a\n"
+              "         backtest, not a prospective check. Run "
+              "`python src/snapshot.py --freeze`\n"
+              "         after each pipeline run to make this check trustworthy.\n")
 
     print(f"OLD data (basis for shipped predictions): through {OLD_HORIZON.date()}")
     print(f"NEW data (ground truth to check against): through {new_horizon.date()}  "
