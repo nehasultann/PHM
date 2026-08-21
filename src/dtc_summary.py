@@ -96,14 +96,31 @@ def fetch_chunk(start: str, end: str, vendor: str, spv: str,
         params["cursor"] = cursor
 
 
+def chunk_bounds(start: str, end: str, chunk_days: int) -> pd.DatetimeIndex:
+    """Half-open chunk boundaries covering [start, end] INCLUSIVE.
+
+    Each chunk runs bounds[i] .. bounds[i+1] - 1 day, so a boundary strictly
+    after `end` must always exist or the final period is silently dropped.
+
+    That is not hypothetical -- the original guard tested `bounds[-1] < end`,
+    which holds for CHUNK_DAYS=20 (date_range lands on 07-29, short of an 08-11
+    end, so the sentinel gets appended) but fails for chunk_days=1, where
+    date_range lands exactly ON 08-11 and no sentinel is added. Daily pulls
+    therefore lost their last day. `<=` covers both: append whenever the last
+    boundary does not already sit past `end`.
+    """
+    bounds = pd.date_range(start, end, freq=f"{chunk_days}D")
+    if bounds.empty or bounds[-1] <= pd.Timestamp(end):
+        bounds = bounds.append(pd.DatetimeIndex([pd.Timestamp(end) + pd.Timedelta(days=1)]))
+    return bounds
+
+
 def ingest(start: str, end: str, vendor: str = "eka", spv: str = "NAGPUR",
           chunk_days: int = CHUNK_DAYS) -> pd.DataFrame:
     session = requests.Session()
     session.headers.update({"Authorization": f"Bearer {_token()}", "Accept": "application/json"})
 
-    bounds = pd.date_range(start, end, freq=f"{chunk_days}D")
-    if bounds.empty or bounds[-1] < pd.Timestamp(end):
-        bounds = bounds.append(pd.DatetimeIndex([pd.Timestamp(end) + pd.Timedelta(days=1)]))
+    bounds = chunk_bounds(start, end, chunk_days)
 
     frames = []
     for i in range(len(bounds) - 1):
