@@ -57,6 +57,13 @@ HORIZON = pd.Timestamp("2026-07-31")    # last day with breakdown data
 FEATURE_WINDOW_DAYS = 30                # telemetry window immediately before origin
 RANDOM_STATE = 42
 
+# DTC observation window (dtc_summary.csv / dtc_forecast.py's own clock) -- NOT
+# the breakdown log's clock. The two event streams start on different days
+# because they come from different source systems; each survival frame uses
+# the origin its own event data was actually observed on.
+DTC_ORIGIN = pd.Timestamp("2026-05-30")
+DTC_HORIZON = pd.Timestamp("2026-08-11")
+
 
 # Telemetry can only plausibly predict failures IT CAN SEE. Mixing tyre
 # punctures, accidents, and steering jams into "any breakdown" asks the model
@@ -106,27 +113,84 @@ def build_survival_frame(event_categories: set[str] | None = None) -> pd.DataFra
     return frame
 
 
-def run(event_categories: set[str] | None, label: str) -> None:
-    print("#" * 78)
-    print(f"# {label}")
-    print("#" * 78)
-    frame = build_survival_frame(event_categories)
+def build_survival_frame_dtc(severity: set[str] | None = None,
+                             systems: set[str] | None = None) -> pd.DataFrame:
+    """Same shape as build_survival_frame, but the event is a vehicle's FIRST
+    dtc_summary.csv record matching the given filters, not a breakdown-log row.
+
+    WHY A SECOND EVENT STREAM: the breakdown log gives 23 usable events (the
+    best result in §10B) -- real, but thin. dtc_summary.csv separately has 253
+    Critical-severity rows across 94 vehicles, and this project's own README
+    describes Critical BMS codes (contactor adhesion, precharge failure,
+    charging-current alarm) as "about as close to 'this pack is genuinely
+    failing' as any signal here." Treating first Critical DTC as an event asks
+    the same concordance question against ~4x the events -- a genuine second
+    check on the 0.646 result, not a replacement for it (an ECU fault code is
+    still not a confirmed repair the way a breakdown-log row is).
+
+    All 253 Critical rows are system=BMS (checked directly, not assumed) --
+    already the electrical/thermal-visible category the breakdown stream had
+    to be restricted to by hand (TELEMETRY_RELEVANT_CATEGORIES), so no
+    equivalent restriction is needed here.
+    """
+    dtc = pd.read_csv(paths.DATA_PROCESSED / "dtc_summary.csv")
+    # NOT parse_dates=[...] on read_csv -- the +05:30 offset in every timestamp
+    # makes pandas fall back to a per-row object array of Timestamps, not a
+    # real datetime64 column, and .dt then fails outright ("Can only use .dt
+    # accessor with datetimelike values"). format="ISO8601" because the
+    # fractional-second component isn't even consistently present ("...12:18:11
+    # +05:30" alongside "...09:21:58.498000+05:30") -- a single strptime format
+    # string can't match both. utc=True then tz_convert(None) drops back to
+    # naive so it compares against DTC_ORIGIN/DTC_HORIZON.
+    dtc["first_occurrence"] = pd.to_datetime(
+        dtc["first_occurrence"], format="ISO8601", utc=True).dt.tz_convert(None)
+    if severity is not None:
+        dtc = dtc[dtc.severity.isin(severity)]
+    if systems is not None:
+        dtc = dtc[dtc.system.isin(systems)]
+    dtc = dtc[(dtc.first_occurrence >= DTC_ORIGIN) & (dtc.first_occurrence <= DTC_HORIZON)]
+
+    first_event = dtc.groupby("vehicle_number").first_occurrence.min()
+
+    daily = vr.load_daily()
+    fleet = sorted(daily.veh.unique())
+
+    X = vr.vehicle_features(
+        daily, (DTC_ORIGIN - pd.Timedelta(days=FEATURE_WINDOW_DAYS)).strftime("%Y-%m-%d"),
+        (DTC_ORIGIN - pd.Timedelta(days=1)).strftime("%Y-%m-%d"))
+    X = X.reindex(fleet)
+
+    time_to_event = first_event.reindex(fleet)
+    duration = (time_to_event.fillna(DTC_HORIZON) - DTC_ORIGIN).dt.days.clip(lower=0)
+    event_observed = time_to_event.notna()
+
+    frame = X.copy()
+    frame["duration"] = duration
+    frame["event"] = event_observed
+    frame = frame.dropna(subset=["duration"])
+    frame = frame[frame.get("days_observed", pd.Series(999, index=frame.index)) >= 15]
+    return frame
+
+
+def evaluate_survival_frame(frame: pd.DataFrame, label: str, origin: pd.Timestamp,
+                            horizon: pd.Timestamp, prefix: str | None,
+                            event_noun: str = "breakdown") -> None:
     print(f"SURVIVAL SETUP")
-    print(f"  origin       : {ORIGIN.date()}")
-    print(f"  horizon      : {HORIZON.date()}  ({(HORIZON-ORIGIN).days} days observed)")
+    print(f"  origin       : {origin.date()}")
+    print(f"  horizon      : {horizon.date()}  ({(horizon-origin).days} days observed)")
     print(f"  vehicles     : {len(frame)}")
-    print(f"  events (first breakdown observed): {int(frame.event.sum())}")
-    print(f"  censored (no breakdown by horizon): {int((~frame.event).sum())}")
+    print(f"  events (first {event_noun} observed): {int(frame.event.sum())}")
+    print(f"  censored (no {event_noun} by horizon): {int((~frame.event).sum())}")
     print(f"  event rate   : {frame.event.mean()*100:.1f}%")
     print()
 
     # ---- 1. Kaplan-Meier: fleet-wide baseline, no covariates ----
     time_, surv_prob = kaplan_meier_estimator(frame.event.values, frame.duration.values)
-    print("=== KAPLAN-MEIER FLEET SURVIVAL CURVE (breakdown-free probability) ===")
+    print(f"=== KAPLAN-MEIER FLEET SURVIVAL CURVE ({event_noun}-free probability) ===")
     for days in [7, 14, 30, 60, 90, 120, 150]:
         idx = np.searchsorted(time_, days, side="right") - 1
         if 0 <= idx < len(surv_prob):
-            print(f"  P(no breakdown yet at {days:3d} days) = {surv_prob[idx]*100:5.1f}%")
+            print(f"  P(no {event_noun} yet at {days:3d} days) = {surv_prob[idx]*100:5.1f}%")
     # BUG THAT WAS HERE: np.searchsorted requires an ASCENDING array; surv_prob
     # is monotonically DECREASING (starts near 1, falls toward 0), so calling
     # searchsorted directly on it returns a meaningless index -- it produced
@@ -135,10 +199,10 @@ def run(event_categories: set[str] | None, label: str) -> None:
     # where survival probability actually drops to or below 0.5 directly.
     below_half = np.where(surv_prob <= 0.5)[0]
     if len(below_half):
-        print(f"  fleet median time-to-first-breakdown: ~{time_[below_half[0]]:.0f} days")
+        print(f"  fleet median time-to-first-{event_noun}: ~{time_[below_half[0]]:.0f} days")
     else:
-        print(f"  fleet median time-to-first-breakdown: not reached within "
-             f"{(HORIZON-ORIGIN).days}-day observation window (>50% still breakdown-free at the end)")
+        print(f"  fleet median time-to-first-{event_noun}: not reached within "
+             f"{(horizon-origin).days}-day observation window (>50% still {event_noun}-free at the end)")
     print()
 
     # ---- 2/3. Cox PH and Random Survival Forest, with honest CV ----
@@ -232,19 +296,34 @@ def run(event_categories: set[str] | None, label: str) -> None:
         below_half = np.where(probs <= 0.5)[0]
         if len(below_half):
             median_days = sf.x[below_half[0]]
-        rows.append({"veh": veh, "median_days_to_breakdown": median_days,
-                     "p_breakdown_within_30d": 1 - np.interp(30, sf.x, probs, left=1.0, right=probs[-1]),
-                     "p_breakdown_within_90d": 1 - np.interp(90, sf.x, probs, left=1.0, right=probs[-1])})
-    out = pd.DataFrame(rows).sort_values("p_breakdown_within_30d", ascending=False)
+        rows.append({"veh": veh, f"median_days_to_{event_noun.replace(' ', '_')}": median_days,
+                     f"p_{event_noun.replace(' ', '_')}_within_30d": 1 - np.interp(30, sf.x, probs, left=1.0, right=probs[-1]),
+                     f"p_{event_noun.replace(' ', '_')}_within_90d": 1 - np.interp(90, sf.x, probs, left=1.0, right=probs[-1])})
+    out = pd.DataFrame(rows).sort_values(f"p_{event_noun.replace(' ', '_')}_within_30d", ascending=False)
     slug = "".join(c if c.isalnum() else "_" for c in label.lower())[:40]
-    prefix = OUTPUT_PREFIX.get(label)
     fname = f"{prefix}_survival_rul_{slug}.csv" if prefix else f"survival_rul_{slug}.csv"
     out_path = paths.OUTPUTS / fname
     out.round(3).to_csv(out_path, index=False)
     print(f"\nwrote {out_path}  ({len(out)} vehicles)")
-    print("\n=== TOP 10 HIGHEST NEAR-TERM BREAKDOWN RISK ===")
+    print(f"\n=== TOP 10 HIGHEST NEAR-TERM {event_noun.upper()} RISK ===")
     print(out.head(10).to_string(index=False))
     print()
+
+
+def run(event_categories: set[str] | None, label: str) -> None:
+    print("#" * 78)
+    print(f"# {label}")
+    print("#" * 78)
+    frame = build_survival_frame(event_categories)
+    evaluate_survival_frame(frame, label, ORIGIN, HORIZON, OUTPUT_PREFIX.get(label))
+
+
+def run_dtc(severity: set[str] | None, systems: set[str] | None, label: str, prefix: str) -> None:
+    print("#" * 78)
+    print(f"# {label}")
+    print("#" * 78)
+    frame = build_survival_frame_dtc(severity, systems)
+    evaluate_survival_frame(frame, label, DTC_ORIGIN, DTC_HORIZON, prefix, event_noun="Critical DTC")
 
 
 if __name__ == "__main__":
@@ -261,3 +340,10 @@ if __name__ == "__main__":
     # since the alternative is guessing at the answer instead of checking it.
     run({"AC/Cooling"}, "AC/COOLING ONLY -- exploratory per-fault-type split")
     run({"Electrical/ITMS"}, "ELECTRICAL/ITMS ONLY -- exploratory per-fault-type split")
+
+    # NEW: a second, denser event stream -- first Critical-severity DTC instead
+    # of a breakdown-log row. 94 events vs. the breakdown stream's 23, a genuine
+    # stress-test of the 0.646 concordance result against ~4x the sample.
+    run_dtc({"Critical"}, None,
+           "CRITICAL DTC first occurrence -- denser event stream vs breakdown log",
+           prefix="25")
