@@ -268,6 +268,32 @@ def _aggregate(rows: pd.DataFrame) -> pd.DataFrame:
     return day.reset_index()
 
 
+# candidates for the leak-free forecast window (dtc_forecast.py, §9A). Deliberately
+# excludes power_abs_p95, min_load, min_regen, min_idle -- the power sensor
+# doesn't exist before 2026-08-04, and every forecast feature window in this
+# project ends 2026-05-29 (strictly pre-DTC-data), so those columns are 100%
+# NaN over the whole window. Confirmed, not assumed: checked directly before
+# writing this list.
+CURATED = [
+    "motor_temp_p50", "motor_temp_p95", "motor_temp_p99",
+    "mcu_temp_p50", "mcu_temp_p95", "mcu_temp_p99",
+    "motor_speed_p95", "motor_arr_dose_rate", "mcu_arr_dose_rate",
+    "min_motor_hot_rate", "min_mcu_hot_rate",
+]
+
+
+def vehicle_features(df: pd.DataFrame, start: str, end: str) -> pd.DataFrame:
+    """Collapse the MCU feature period to one row per vehicle, same shape as
+    vehicle_risk.vehicle_features so the two merge cleanly on `veh`."""
+    w = df[(df.day >= start) & (df.day <= end)].copy()
+    cols = [c for c in CURATED if c in w.columns]
+    g = w.groupby("veh")
+    out = g[cols].mean().add_prefix("mcu_").add_suffix("_mean")
+    out = out.join(g[cols].quantile(0.95).add_prefix("mcu_").add_suffix("_p95"))
+    out["mcu_days_observed"] = g.size()
+    return out
+
+
 def build_day(args) -> pd.DataFrame | None:
     date, keys = args
     cache = os.path.join(CACHE_DIR, f"{date}.parquet")
