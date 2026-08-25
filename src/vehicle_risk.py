@@ -69,6 +69,8 @@ TARGET_START, TARGET_END = "2026-06-01", "2026-07-31"
 
 MIN_DAYS_OBSERVED = 20      # a vehicle needs history for its aggregate to mean anything
 
+PACKS = ("a", "b", "c")
+
 # RESULT (bootstrap Spearman vs severity-weighted event score, 95% CI):
 #
 #   window                          physics (1 feat)      LightGBM (15 feat)   learned wins
@@ -196,6 +198,49 @@ def vehicle_features(df: pd.DataFrame, start: str, end: str) -> pd.DataFrame:
         out[f"{c}_slope30"] = pd.Series(slopes)
 
     return out[out.days_observed >= MIN_DAYS_OBSERVED]
+
+
+def pack_asymmetry_features(df: pd.DataFrame, start: str, end: str) -> pd.DataFrame:
+    """Within-vehicle pack-to-pack SOC asymmetry -- self-referencing, immune to
+    fleet composition, unlike the fleet-percentile `soc_spread_p95`.
+
+    `soc_spread` (in s3_features.py) is magnitude only: max(pack) - min(pack)
+    can't tell "pack C is always the low one" from "a different pack drifts
+    low every day". `soc_dev_{a,b,c}_mean` (also s3_features.py) instead keeps
+    each pack's signed daily deviation from THAT VEHICLE's own 3-pack mean --
+    three packs on one bus share ambient and duty cycle, so this needs no
+    fleet normalisation at all. Two vehicle-level features come out of it:
+
+        pack_asym_magnitude    signed mean deviation of whichever pack sits
+                                furthest from this vehicle's own mean over the
+                                whole window -- continuous, not thresholded
+        pack_asym_consistency  fraction of days that SAME pack is also that
+                                day's most-deviant pack (~0.33 = the outlier
+                                pack is essentially random day to day, i.e.
+                                noise; 1.0 = one pack diverges every day, i.e.
+                                a persistent, probably-real imbalance)
+
+    Requires the s3_features.py v2 schema (soc_dev_*_mean columns). Returns an
+    empty frame on an older feature table so callers can join it unconditionally.
+    """
+    dev_cols = [f"soc_dev_{p}_mean" for p in PACKS]
+    if not all(c in df.columns for c in dev_cols):
+        return pd.DataFrame()
+
+    w = df[(df.day >= start) & (df.day <= end)]
+    rows = {}
+    for veh, gg in w.groupby("veh"):
+        dev = gg[dev_cols].dropna(how="all")
+        if len(dev) < 10:
+            continue
+        window_mean = dev.mean()                     # this vehicle's per-pack mean over the window
+        dominant = window_mean.abs().idxmax()         # which pack sits furthest out, on average
+        daily_dominant = dev.abs().idxmax(axis=1)      # which pack is furthest out EACH day
+        rows[veh] = {
+            "pack_asym_magnitude": window_mean[dominant],
+            "pack_asym_consistency": (daily_dominant == dominant).mean(),
+        }
+    return pd.DataFrame(rows).T
 
 
 # --------------------------------------------------------------------------- #

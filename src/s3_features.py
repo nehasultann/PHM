@@ -51,7 +51,11 @@ BUCKET = "transvolt-mvp-bucket-ap-south-1"
 PREFIX = "eka_raw_parsed_bms/"
 REGION = "ap-south-1"
 INVENTORY = paths.DATA_RAW / "s3_inventory.csv"
-CACHE_DIR = paths.DATA_CACHE / "s3_daily_cache"
+# v2: schema gained the per-pack soc_dev_{a,b,c}_mean columns (within-vehicle
+# pack asymmetry, see README). Versioned rather than overwritten in place --
+# the old cache lacks those columns, and build_day() trusts cache presence
+# blindly, so reusing the same dir would silently ship the old schema.
+CACHE_DIR = paths.DATA_CACHE / "s3_daily_cache_v2"
 OUTPUT = paths.DATA_PROCESSED / "daily_features_s3.parquet"
 
 PACKS = ("a", "b", "c")
@@ -161,6 +165,16 @@ def _derive(df: pd.DataFrame) -> pd.DataFrame:
 
     # ---- imbalance (unchanged) ----
     o["soc_spread"] = soc.max(axis=1) - soc.min(axis=1)
+
+    # ---- NEW: within-vehicle pack identity, not just fleet-relative spread ----
+    # soc_spread (above) is magnitude only -- it can't tell "pack C is always
+    # the low one" from "a different pack drifts low every day". Each pack's
+    # signed deviation from THIS vehicle's own 3-pack mean is self-referencing
+    # (three packs on one bus share ambient and duty cycle, so this needs no
+    # fleet-percentile normalisation) and preserves which pack, not just how far.
+    soc_row_mean = soc.mean(axis=1)
+    for p in PACKS:
+        o[f"soc_dev_{p}"] = df[f"{p}_battery_pack_soc"] - soc_row_mean
     o["cell_delta"] = _nanmax_rows(np.column_stack(
         [df[f"{p}_max_cell_volt"].to_numpy() - df[f"{p}_min_cell_volt"].to_numpy()
          for p in PACKS]))
@@ -284,6 +298,11 @@ def _aggregate(rows: pd.DataFrame) -> pd.DataFrame:
                          .rename("coolant_dt_underload"))
     else:
         day["coolant_dt_underload"] = np.nan
+
+    # per-pack mean SOC deviation from this vehicle's own 3-pack mean, per day
+    dev_cols = [f"soc_dev_{p}" for p in PACKS]
+    day = day.join(g[dev_cols].mean().add_suffix("_mean"))
+
     return day.reset_index()
 
 
