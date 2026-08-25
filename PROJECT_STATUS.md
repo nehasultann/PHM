@@ -85,11 +85,20 @@ S3 telemetry (236M) --> vehicle_risk.py         --> alarm_index.py (v2)         
 
 DTC fault codes      --> dtc_summary.py          --> dtc_validate.py             --> 09_dtc_validation.csv
 (real ECU codes)                                     dtc_propensity.py          --> 10_dtc_propensity_ranking.csv
-                                                       dtc_forecast.py (§9A)      --> 11_dtc_forecast_by_fault_type.csv
+                                                       dtc_forecast.py (§9A/9D)   --> 11_dtc_forecast_by_fault_type.csv
                                                        correlation_matrix.py (§9B)--> 16_/17_correlation_matrix*
 
-Depot breakdown logs --> breakdown_ingest.py     --> survival_model.py (§10B)    --> 13_/14_survival_rul_*.csv
-(real downtime events)   (251 incidents cleaned)
+Depot breakdown logs --> breakdown_ingest.py     --> survival_model.py           --> 13_/14_survival_rul_*.csv (§10B)
+(real downtime events)   (251 incidents cleaned)      (Kaplan-Meier/Cox/RSF)     --> 25_survival_rul_critical_dtc_*.csv (§10D,
+                                                                                       2nd event stream: first Critical DTC)
+
+Motor/MCU telemetry  --> mcu_features.py         --> dtc_precursor.py            --> 24_dtc_precursor_signature.csv
+(NEW — see README §4.5)  (vehicle-day features)      (retrospective, w/ BMS       (NOT a forecast — see caveat below)
+                          |                           telemetry, case-crossover)
+                          +-> also joined into dtc_forecast.py as candidate features (§9D)
+
+Within-vehicle pack   --> s3_features.py (v2)     --> dtc_forecast.py (§9D)      --> #2 feature by importance for the
+asymmetry (NEW)           (soc_dev_{a,b,c}_mean)                                     best-forecasting BMS target
 
                                           all of the above -->  export_fleet_report.py (§10C)
                                                                  export_upcoming_forecast.py
@@ -127,23 +136,29 @@ Every output in `outputs/` is now numbered by build order (`01_` → `18_`), wit
 
 Three independent methods, same answer. That's about as solid as a finding gets in this project.
 
-### 5.2 Which fault is coming — `dtc_forecast.py` (§9A)
+### 5.2 Which fault is coming — `dtc_forecast.py` (§9A, extended §9D)
 
-Features from Feb 5 – May 29 2026 (strictly before any DTC data exists) forecasting whether each fault family occurs at all in the Jun–Aug DTC window:
+Features from Feb 5 – May 29 2026 (strictly before any DTC data exists) forecasting whether each fault family occurs at all in the Jun–Aug DTC window. As of this session, candidate features also include MCU/motor telemetry and within-vehicle pack asymmetry (§9D), and every score also ships an out-of-fold-calibrated probability:
 
 | Fault family | Base rate | Best baseline (unfitted) | LightGBM | Verdict |
 |---|---|---|---|---|
-| **Charging Current Alarm** (dominant Critical DTC) | 30.6% | SOC imbalance: **AUC 0.748** | 0.624 | **Forecastable, months ahead** |
-| Any Critical-severity fault | 38.9% | SOC imbalance: 0.691 | 0.633 | Forecastable |
-| Any BMS fault | 43.2% | SOC imbalance: 0.652 | 0.608 | Forecastable |
-| Cell balance alarm | 10.5% | LightGBM: 0.683 | — | Forecastable, but n=24 positives — treat cautiously |
-| Any VCU/CAN-bus fault | 28.8% | ~0.51 (chance) | 0.419 | **Not forecastable** — genuine negative result |
+| **Charging Current Alarm** (dominant Critical DTC) | 30.7% | SOC imbalance: **AUC 0.740** | 0.660 | **Forecastable, months ahead** |
+| Any Critical-severity fault | 39.0% | SOC imbalance: 0.686 | 0.642 | Forecastable |
+| Any BMS fault | 43.3% | SOC imbalance: 0.649 | 0.652 | Forecastable |
+| Cell balance alarm | 10.4% | LightGBM: 0.654 | — | Forecastable, but n=24 positives — treat cautiously |
+| Any VCU/CAN-bus fault | 28.6% | ~0.51 (chance) | 0.443 | **Not forecastable** — genuine negative result |
+
+*(Baselines shifted ~0.005–0.01 from earlier reports because rebuilding the
+feature table to add pack-asymmetry columns dropped 2 of 182 day-partitions to
+memory pressure — see §9D pending item. Not a change to the underlying signal.)*
 
 Simple unfitted baselines beat LightGBM on every target with enough data to trust — the same pattern that holds everywhere else in this project.
 
 **Why VCU/CAN faults don't forecast:** wiring damage, connector corrosion, chafing — physical/mechanical events, not a slow degradation process visible in electrical or thermal telemetry. A useful negative result: don't expect a telemetry warning system to catch this failure mode; physical inspection has to.
 
-### 5.3 When it's coming — `survival_model.py` (§10B)
+**New this session (§9D):** MCU telemetry and within-vehicle pack asymmetry (`pack_asym_magnitude`/`pack_asym_consistency` — which pack diverges from *that vehicle's own* 3-pack mean, and how consistently, not just fleet-percentile spread) were added as LightGBM candidates. Neither beats `soc_spread_p95` as a standalone baseline, but `pack_asym_magnitude` is the **#2 most important feature** (behind `soc_spread_p95_mean`) for Charging Current Alarm, the best-forecasting target — a genuine second signal, not a replacement. Out-of-fold isotonic calibration was also added: helps for 1 of 5 targets, makes Brier score worse for 3 — an honest small-n result, not the clean win hoped for.
+
+### 5.3 When it's coming — `survival_model.py` (§10B, second event stream §10D)
 
 The first genuine time-to-event (RUL-style) modelling in the project, using real breakdown timestamps as the event and Kaplan-Meier / Cox PH / Random Survival Forest from `scikit-survival`.
 
@@ -154,8 +169,11 @@ The first genuine time-to-event (RUL-style) modelling in the project, using real
 | HV/Battery only | 9 / 92 | 0.600 (unfitted physics, no CV) | Too few events — reported as inconclusive, not forced |
 | AC/Cooling only (exploratory) | 5 / 92 | 0.636 (no CV) | Too few events to trust at all |
 | Electrical/ITMS only (exploratory) | 14 / 92 | 0.462 (no CV) | Below chance, still one event short of the CV gate |
+| **NEW — Critical DTC, first occurrence** (§10D, second event stream) | **88 / 224** | **0.632 (RSF)**, 0.624 (Cox PH) | **Corroborates the 0.646 result on ~4x the events** — first split besides the main one with enough events to cross-validate cleanly |
 
 **The finding that matters most operationally:** restricting the event definition to what telemetry can plausibly see turns a negative result (0.534) into a real one (0.646). *Which* target you ask a model to hit matters as much as the model itself — the same lesson §9A found independently.
+
+**New this session:** the breakdown log's 23-event result was the only one in this table with enough events to trust — a real constraint, since more breakdown-log months take time to accumulate. `dtc_summary.csv`'s 253 Critical-severity rows (94 vehicles) offered a denser, already-available second event stream: first Critical DTC as the event, on the DTC data's own clock (origin 2026-05-30, not the breakdown log's 2026-03-01). Result: 0.632/0.624, landing in the same range as 0.646 — genuine corroboration of the original finding, not a stronger claim replacing it (an ECU code is not a confirmed repair the way a breakdown-log row is).
 
 **Why "which fault + what window" isn't fused into one estimate yet:** tested directly (splitting the survival model per individual fault category), and every split falls below the 15-event threshold needed for a trustworthy cross-validated estimate. This is a sample-size wall, quantitatively confirmed — not a modelling problem waiting on a better algorithm.
 
@@ -211,13 +229,16 @@ Honest negative results, worth keeping on record so nobody re-tries them without
 1. **Field validation — the single highest-leverage item, never actually executed.** Give the depot the top-10 of the survival RUL list + top-20 of `alarm_index.csv` + 10 random controls, **blind**, and record what's actually found. Every "inconclusive" result in this project is inconclusive because of sample size — this is the fastest way to grow it, not just wait for it.
 2. **More months of breakdown data.** The real, repeated constraint behind almost every caveat above: 23 events for the best survival result, 5–14 for anything split by individual fault type.
 3. **Per-fault-type survival**, once each category's event count clears ~15–20 (Electrical/ITMS at 14 events is closest).
-4. **Fix SOC zero-inflation ranking** in `alarm_index.py` — 93.5% of vehicles read exactly zero on what is now the dominant weight, so percentile ranking is closer to binary than graded below the top few vehicles.
-5. **Investigate the 98%-of-fleet motor overheat DTC (code 90.91)** — either a genuine widespread MCU/motor issue or a miscalibrated trigger threshold. Flagged, not yet looked into.
+4. **Fix SOC zero-inflation ranking** in `alarm_index.py` — 93.5% of vehicles read exactly zero on what is now the dominant weight, so percentile ranking is closer to binary than graded below the top few vehicles. `pack_asym_magnitude` (new this session, §9D) is a plausible fix — self-referencing, so it doesn't zero-inflate the way a fleet-percentile threshold does — but it's only wired into `dtc_forecast.py` so far, not into `alarm_index.py`'s weights.
+5. **Investigate the 98%-of-fleet motor overheat DTC (code 90.91) — progressed.** Real motor/controller telemetry now exists (`mcu_features.py`), a retrospective precursor study (`dtc_precursor.py`) found a thermal/SOH signature in the 3 days before a fault, and MCU features are now candidate inputs to `dtc_forecast.py` (§9D — `mcu_motor_arr_dose_rate_p95` reached the top-10 feature list for the best-forecasting BMS target). **Still open:** exposure thresholds remain uncalibrated placeholders, and code 90.91 itself is still excluded as a forecasting *target* (98% positive rate, no discriminative power) — MCU telemetry now helps forecast *BMS* faults, but no forward forecast *of motor overheat itself* exists yet. See README §4.5, §9C, §9D.
 6. **Open data asks:**
    - Pack serial numbers — 100% null; packs can swap between vehicles undetected, so pack-level lifecycle tracking is currently impossible
    - Transmitted telemetry resolution (0.1V pack / 1mV cell / 0.1°C) — a telematics config change, not a hardware limit; gates any electrochemical modelling
    - Confirm DTC retention/re-pull behaviour periodically — the earliest available day has moved between sessions, and the rolling-window vs. hard-start-date behaviour isn't yet established
-7. **Extend the aggregate DTC-propensity result** with bootstrap confidence intervals and repeat across 3–4 feature/target window splits — currently validated on one window, which is one data point.
+7. **Extend the aggregate DTC-propensity result** with bootstrap confidence intervals and repeat across 3–4 feature/target window splits — currently validated on one window, which is one data point. Now also applies to the new Critical-DTC survival result (§10D) and the calibrated forecast scores (§9D) — none of this session's new numbers have confidence intervals either.
+8. **Wire the new Critical-DTC survival stream into `export_fleet_report.py`** (§10D) — currently a standalone CSV (`25_survival_rul_critical_dtc_*.csv`), not yet in the Vehicle Watchlist alongside the breakdown-based survival probabilities.
+9. **Recover 2 dropped day-partitions in `daily_features_s3.parquet`** — the pack-asymmetry rebuild (§9D) hit `MemoryError` on `2026-05-27` and `2026-06-15` under 8 parallel workers; re-run `s3_features.py` with fewer workers or more memory to recover full coverage. Currently harmless (already reflected in the numbers above) but worth fixing for completeness.
+10. **Re-evaluate isotonic calibration** (§9D) with a coarser method (binned/Platt) or more data — out-of-fold isotonic regression only clearly helped 1 of 5 forecast targets at ~230 vehicles / 5-fold CV; the calibrator itself is currently data-starved.
 
 ---
 
@@ -226,3 +247,5 @@ Honest negative results, worth keeping on record so nobody re-tries them without
 The project moved from *"which vehicles look stressed"* to *"which specific fault is statistically likely coming, months ahead, on the strongest and most independently-confirmed signal in the project — and, for one merged category, roughly what time window."* That's a real, working, if still narrow, prognostics capability — not a complete RUL system.
 
 What stands between here and a fuller system is no longer modelling technique. Every model choice in this project has been tested against a baseline, a random-shuffle check, or an FDR correction before being trusted. What's actually binding every remaining "inconclusive" result is sample size — specifically, more months of the real breakdown log now finally in hand, and the field validation that was always the fastest way to grow it.
+
+This session's additions (§9D, §10D) leaned the other way: instead of waiting on new data collection, they squeezed more signal out of data already on disk — MCU telemetry and within-vehicle pack asymmetry as new candidate features, isotonic calibration on the forecast scores, and a second, ~4x-denser survival event stream that corroborates the project's one positive survival result (0.632 on 88 Critical-DTC events vs. 0.646 on 23 breakdown events) instead of resting on it alone. None of these replace the field validation and breakdown-log growth above as the highest-leverage next steps — they're what was available to do without waiting on either.
